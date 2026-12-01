@@ -189,6 +189,21 @@
   .tabela-apostas td[data-l]::before{content:attr(data-l);display:block;font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:2px;}
   .tabela-apostas td.c-nums .balls-row{gap:6px;}
 }
+
+/* Histórico de Resultados: no celular cada concurso vira um cartão (bolas em 2 linhas) */
+.tabela-hist td.h-nums{min-width:230px;}
+@media (max-width:760px){
+  .tabela-hist thead{display:none;}
+  .tabela-hist, .tabela-hist tbody{display:block;width:100%;}
+  .tabela-hist tr{display:grid;grid-template-columns:auto 1fr auto auto;grid-template-areas:"conc data soma par" "nums nums nums nums";align-items:center;gap:8px 14px;padding:14px 4px;border-bottom:1px solid var(--border);}
+  .tabela-hist tr:hover td{background:none;}
+  .tabela-hist td{display:block;border:none;padding:0;min-width:0;font-size:13px;}
+  .tabela-hist td.h-conc{grid-area:conc;font-size:15px;} .tabela-hist td.h-data{grid-area:data;color:var(--muted);}
+  .tabela-hist td.h-soma{grid-area:soma;} .tabela-hist td.h-par{grid-area:par;}
+  .tabela-hist td[data-l]::before{content:attr(data-l) " ";font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);}
+  .tabela-hist td.h-nums{grid-area:nums;min-width:0;} .tabela-hist td.h-nums .balls-row{gap:6px;}
+}
+@media (max-width:760px){ .table-wrap td .balls-row{flex-wrap:wrap;} .table-wrap td:has(.balls-row){min-width:200px;} }
 </style>
 
 <style>
@@ -920,7 +935,7 @@ tr:hover td{background:rgba(255,255,255,0.05);}
           <span style="font-size:13px;color:var(--muted);" id="hist-count"></span>
         </div>
         <div class="table-wrap">
-          <table>
+          <table class="tabela-hist">
             <thead>
               <tr><th>Concurso</th><th>Data</th><th>Dezenas sorteadas</th><th>Soma</th><th>Pares</th></tr>
             </thead>
@@ -1958,63 +1973,96 @@ function salvarNovoResultado() {
   hojeStep(2);
 }
 
+// Completa a base: busca o último concurso disponível e baixa TODOS os que faltam
+// entre os 600 mais recentes (novos e buracos deixados por falhas de rede no download inicial).
+async function ultimoConcursoDisponivel() {
+  const urls = ['https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil/','https://api.guidi.dev.br/loteria/lotofacil/ultimo','https://loteriascaixa-api.herokuapp.com/api/lotofacil/latest'];
+  for (const url of urls) {
+    try {
+      const r = await fetch(url, {signal:AbortSignal.timeout(6000)});
+      if (!r.ok) continue;
+      const data = await r.json();
+      const c = parseInt(data.numero||data.numeroConcurso||data.concurso);
+      if (c) return c;
+    } catch(e) {}
+  }
+  return null;
+}
+async function baixarConcurso(c) {
+  const urls = [`https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil/${c}`,`https://api.guidi.dev.br/loteria/lotofacil/${c}`,`https://loteriascaixa-api.herokuapp.com/api/lotofacil/${c}`];
+  for (let tentativa = 0; tentativa < 2; tentativa++) {
+    for (const url of urls) {
+      try {
+        const r = await fetch(url, {signal:AbortSignal.timeout(8000)});
+        if (!r.ok) continue;
+        const data = await r.json();
+        const bolas = data.dezenas||data.listaDezenas||data.dezenasSorteadasOrdemSorteio;
+        const concurso = parseInt(data.numero||data.numeroConcurso||data.concurso);
+        if (bolas && concurso === c) return {c, d:data.dataApuracao||data.data||'', b:bolas.map(Number).sort((a,b)=>a-b)};
+      } catch(e) {}
+    }
+    await new Promise(res=>setTimeout(res,800));
+  }
+  return null;
+}
+let _completandoBase = false;
+async function completarBase(opcoes = {}) {
+  const { silencioso = false, aoProgredir = null } = opcoes;
+  if (_completandoBase || !RESULTADOS.length) return { novos: 0, faltando: 0 };
+  _completandoBase = true;
+  try {
+    const ultimo = await ultimoConcursoDisponivel();
+    if (!ultimo) return { erro: true, novos: 0, faltando: 0 };
+    const tem = new Set(RESULTADOS.map(r => r.c));
+    const faltam = [];
+    for (let c = ultimo; c > ultimo - 600 && c > 0; c--) if (!tem.has(c)) faltam.push(c);
+    if (!faltam.length) return { novos: 0, faltando: 0 };
+    const novos = [];
+    let feitos = 0;
+    const fila = [...faltam];
+    async function trabalhador() {
+      while (fila.length) {
+        const c = fila.shift();
+        const r = await baixarConcurso(c);
+        if (r) novos.push(r);
+        feitos++;
+        if (aoProgredir) aoProgredir(feitos, faltam.length);
+        await new Promise(res=>setTimeout(res,150));
+      }
+    }
+    await Promise.all([trabalhador(), trabalhador(), trabalhador()]);
+    if (novos.length) {
+      novos.forEach(r => { if (!RESULTADOS.find(x => x.c === r.c)) RESULTADOS.push(r); });
+      RESULTADOS.sort((a,b)=>b.c-a.c);
+      if (RESULTADOS.length > 600) RESULTADOS.splice(600);
+      Object.assign(STATS, calcStats(RESULTADOS));
+      histFiltered = [...RESULTADOS]; currentPage = 1;
+      try { renderHistorico(); renderDashboard(); } catch(e) {}
+      const fl = document.getElementById('freq-list-items'); if (fl) fl.innerHTML = '';
+      const pt = document.getElementById('pares-tbody'); if (pt) pt.innerHTML = '';
+      await salvarDadosCompletos();
+      atualizarUltimoLocal();
+      if (!silencioso || novos.length) notify(`Base atualizada: ${novos.length} concurso(s) adicionado(s).`);
+    }
+    return { novos: novos.length, faltando: faltam.length - novos.length };
+  } finally {
+    _completandoBase = false;
+  }
+}
+
 async function buscarEmLote() {
   const btn = document.getElementById('btn-lote');
   const status = document.getElementById('lote-status');
   if (!RESULTADOS.length) { abrirDownloadBase(); return; }
   btn.disabled = true; btn.textContent = '⟳ Buscando...';
-  const ultimoLocal = RESULTADOS[0].c;
-  const novos = [];
-  let ultimoDisp = ultimoLocal;
-  try {
-    const urls = ['https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil/','https://api.guidi.dev.br/loteria/lotofacil/ultimo'];
-    for (const url of urls) {
-      try {
-        const r = await fetch(url, {signal:AbortSignal.timeout(6000)});
-        if (!r.ok) continue;
-        const data = await r.json();
-        const c = data.numero||data.numeroConcurso||data.concurso;
-        if (c) { ultimoDisp = parseInt(c); break; }
-      } catch(e) {}
-    }
-  } catch(e) {}
-  if (ultimoDisp <= ultimoLocal) {
-    status.innerHTML = '<span style="color:var(--green);">✓ Base já atualizada!</span>';
-    btn.disabled = false; btn.textContent = '⟳ Atualizar vários concursos em falta'; return;
-  }
-  status.innerHTML = `<span style="color:var(--gold);">Buscando ${ultimoDisp-ultimoLocal} concurso(s)...</span>`;
-  for (let c = ultimoLocal + 1; c <= ultimoDisp; c++) {
-    try {
-      const urls = [`https://servicebus2.caixa.gov.br/portaldeloterias/api/lotofacil/${c}`,`https://api.guidi.dev.br/loteria/lotofacil/${c}`];
-      for (const url of urls) {
-        try {
-          const r = await fetch(url, {signal:AbortSignal.timeout(8000)});
-          if (!r.ok) continue;
-          const data = await r.json();
-          const bolas = data.dezenas||data.listaDezenas;
-          const concurso = data.numero||data.numeroConcurso;
-          if (bolas && concurso) { novos.push({c:parseInt(concurso),d:data.dataApuracao||'',b:bolas.map(Number).sort((a,b)=>a-b)}); break; }
-        } catch(e) {}
-      }
-    } catch(e) {}
-    await new Promise(res=>setTimeout(res,300));
-  }
+  status.innerHTML = '<span style="color:var(--gold);">Conferindo quais concursos faltam...</span>';
+  const r = await completarBase({ aoProgredir: (f, t) => { status.innerHTML = `<span style="color:var(--gold);">Buscando ${f} / ${t} concurso(s)...</span>`; } });
   btn.disabled = false; btn.textContent = '⟳ Atualizar vários concursos em falta';
-  if (!novos.length) { status.innerHTML = '<span style="color:var(--red);">⚠ Não foi possível buscar. Tente mais tarde.</span>'; return; }
-  novos.sort((a,b)=>b.c-a.c).forEach(r=>{ if(!RESULTADOS.find(x=>x.c===r.c)) RESULTADOS.unshift(r); }); RESULTADOS.sort((a,b)=>b.c-a.c);
-  if (RESULTADOS.length > 600) RESULTADOS.splice(600);
-  Object.assign(STATS, calcStats(RESULTADOS));
-  histFiltered = [...RESULTADOS]; currentPage = 1;
-  renderHistorico(); renderDashboard();
-  document.getElementById('freq-list-items').innerHTML = '';
-  document.getElementById('pares-tbody').innerHTML = '';
-  await salvarDadosCompletos();
-  const ult = RESULTADOS[0];
-  document.getElementById('local-concurso').textContent = 'Concurso ' + ult.c;
-  document.getElementById('local-data').textContent = ult.d;
-  document.getElementById('local-bolas').innerHTML = ult.b.map(n=>ballHtml(n,'result','sm')).join('');
-  status.innerHTML = `<span style="color:var(--green);">✓ ${novos.length} concurso(s) adicionado(s)!</span>`;
-  notify(`${novos.length} concurso(s) adicionados!`);
+  if (r.erro) { status.innerHTML = '<span style="color:var(--red);">⚠ Não foi possível consultar a Caixa agora. Tente mais tarde.</span>'; return; }
+  if (!r.novos && !r.faltando) { status.innerHTML = '<span style="color:var(--green);">✓ Base completa e atualizada!</span>'; return; }
+  status.innerHTML = r.faltando
+    ? `<span style="color:var(--gold);">✓ ${r.novos} adicionado(s). ${r.faltando} ainda não responderam; toque de novo daqui a pouco.</span>`
+    : `<span style="color:var(--green);">✓ ${r.novos} concurso(s) adicionado(s). Base completa!</span>`;
 }
 
 // ========== CONFERÊNCIA ==========
@@ -2272,11 +2320,11 @@ function renderHistorico() {
   const slice = histFiltered.slice(start, start+PER_PAGE);
   document.getElementById('hist-tbody').innerHTML = slice.map(r=>`
     <tr>
-      <td><strong>${r.c}</strong></td>
-      <td>${r.d}</td>
-      <td><div class="balls-row">${r.b.map(n=>ballHtml(n,'','sm')).join('')}</div></td>
-      <td>${soma(r.b)}</td>
-      <td>${pares(r.b)}</td>
+      <td class="h-conc"><strong>${r.c}</strong></td>
+      <td class="h-data">${r.d}</td>
+      <td class="h-nums"><div class="balls-row">${r.b.map(n=>ballHtml(n,'','sm')).join('')}</div></td>
+      <td class="h-soma" data-l="Soma">${soma(r.b)}</td>
+      <td class="h-par" data-l="Pares">${pares(r.b)}</td>
     </tr>`).join('');
   const pages = Math.ceil(histFiltered.length/PER_PAGE);
   const pag = document.getElementById('hist-pagination');
@@ -2590,6 +2638,10 @@ async function init() {
   document.getElementById('topbar-sub').textContent = 'Hoje, ' + new Date().toLocaleDateString('pt-BR',{weekday:'long',day:'numeric',month:'long'});
   await verificarPrimeiroAcesso();
   goTo('hoje');
+  // Web: mantém a base dos últimos 600 concursos completa e em dia, sem o usuário precisar fazer nada
+  if (!window.electronAPI && RESULTADOS.length) {
+    setTimeout(() => { completarBase({ silencioso: true }).catch(e => console.error('completarBase:', e)); }, 2500);
+  }
 }
 // O app só é montado depois que o login e a assinatura forem confirmados
 window._iniciarApp = function() {
